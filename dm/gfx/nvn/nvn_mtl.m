@@ -3185,6 +3185,34 @@ static void draw_copy_flush(void) {
     }
     enc_b_end(g_blit); g_blit = nil;
 }
+// A buffer copy whose source or destination is guest memory outside every memory pool (Fire Emblem: Three Houses, 1.2.0, at the first save mount on an iPhone:
+// src 0x7011db0000 in the heap, n 0x400). Every address the host hands out is a CPU address, so the pages are there: they are wrapped in a one-off zero-copy buffer
+// and the copy runs in order on the GPU instead of the host aborting. Only readable and writable pages are wrapped; at most LOOSE_MAX such buffers are made (each is
+// kept for the rest of the run), after which the copy aborts as before. DM_NVN_LOOSE_COPY=0 turns it off.
+enum { LOOSE_MAX = 256 };
+static int loose_buf(uint64_t addr, uint64_t n, void **buf, uint64_t *off) {
+    static int on = -1, made;
+    if (on < 0) { const char *e = getenv("DM_NVN_LOOSE_COPY"); on = !(e && !strcmp(e, "0")); }
+    if (!on || !addr || n > UINT64_MAX - addr) return 0;
+    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)addr & ~(pg - 1), b = ((uintptr_t)(addr + n) + pg - 1) & ~(pg - 1);
+    for (vm_address_t r = a; r < b; ) {   // every page must be mapped read-write, or Metal would wrap something the game does not own
+        vm_address_t q = r; vm_size_t rs = 0; vm_region_basic_info_data_64_t vi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &q, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj) != KERN_SUCCESS || q > r
+            || (vi.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) return 0;
+        r = q + rs;
+    }
+    pthread_mutex_lock(&g_mu);
+    if (made >= LOOSE_MAX) { pthread_mutex_unlock(&g_mu); return 0; }
+    id<MTLBuffer> tb = pool_buf(a, b);
+    if (tb) { [g_keep addObject:tb]; made++; }
+    int k = made;
+    pthread_mutex_unlock(&g_mu);
+    if (!tb) return 0;
+    res_add(tb); res_commit();
+    *buf = (__bridge void *)tb; *off = addr - a;
+    if (k <= 8) MLOG("[RED] buffer copy: %#llx+%#llx is in no memory pool; copied through a one-off buffer over its pages (%d of at most %d)", (unsigned long long)addr, (unsigned long long)n, k, LOOSE_MAX);
+    return 1;
+}
 static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
     if (!n) return;
     int forward = replay && enc_open() && draw_copy_defer(src, dst, n);
@@ -3195,6 +3223,10 @@ static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
     void *sb, *db; uint64_t so, dof;
     int aok = mtl_addr(src, n, &sb, &so), valved = t_valve_refused;   // mtl_addr clears the flag, so keep both lookups' answers
     int dok = aok ? mtl_addr(dst, n, &db, &dof) : 0; valved |= aok && t_valve_refused;
+    if ((!aok || !dok) && !valved) {   // outside every pool, not refused by the valve: try the pages themselves (loose_buf)
+        if (!aok) aok = loose_buf(src, n, &sb, &so);
+        if (aok && !dok) { dok = mtl_addr(dst, n, &db, &dof); valved |= t_valve_refused; if (!dok && !valved) dok = loose_buf(dst, n, &db, &dof); }
+    }
     if (!aok || !dok) {
         if (!valved) { void nvn_vpool_note(uint64_t, char *, size_t); char sn[256], dn[256]; nvn_vpool_note(src, sn, sizeof sn); nvn_vpool_note(dst, dn, sizeof dn);
             MDIE("buffer copy address is in no memory pool src=%#llx%s dst=%#llx%s n=%#llx", (unsigned long long)src, sn, (unsigned long long)dst, dn, (unsigned long long)n); }
