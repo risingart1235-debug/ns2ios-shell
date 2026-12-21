@@ -284,8 +284,7 @@ jobs:
     # xcode-27, not macos-26: upstream's iOS code now uses an iOS 27 API (CMMotionManager.deviceMotionBody, cca3333), and
     # @available(iOS 27, *) guards the call, not the symbol -- with the macos-26 image's iOS 26.5 SDK the build stops at
     # "property 'deviceMotionBody' not found on object of type 'CMMotionManager *'" and nothing can be published.
-    # Personal forks get no runner for the xcode-27 label: run on GitHub's standard macos-26 image and pick the newest Xcode 27 it carries (next step)
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     outputs:
       version: ${{ steps.tree.outputs.version }}
@@ -294,13 +293,6 @@ jobs:
       sha: ${{ steps.sync.outputs.sha }}
       fp: ${{ steps.tree.outputs.fp }}
     steps:
-      - name: Pick Xcode 27
-        run: |
-          ls -d /Applications/Xcode*.app || true
-          X=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -1 || true)
-          if [ -z "$X" ]; then echo "::error::this macos-26 image carries no Xcode 27 (the iOS 27 SDK is needed)"; exit 1; fi
-          sudo xcode-select -s "$X/Contents/Developer"
-          xcodebuild -version; xcrun --sdk iphoneos --show-sdk-version
       - name: Check out this fork
         uses: actions/checkout@v4
         with:
