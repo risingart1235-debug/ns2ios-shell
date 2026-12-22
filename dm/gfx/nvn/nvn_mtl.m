@@ -1650,7 +1650,7 @@ static int big_can_drain_now(void);
 static id<MTLBuffer> pool_buf(uintptr_t a, uintptr_t b);   // a pool's zero-copy buffer over [a, b), made over writable pages (below)
 static _Thread_local int t_valve_refused;   // this thread's last big_new found the residency valve closed (defined with it, below): the lookup fails and the caller drops that command
 static int res_valve_ok(uint64_t n);   // the residency valve, defined beside pool_buf
-static int g_bidx[BIG_MAX], g_bidx_ok;   // g_big's indices by lo, for big_of: every pool over BIG_MIN is in here now, and a lookup must not walk them
+static int g_bidx[BIG_MAX], g_bidx_ok, g_bidx_nested;   // g_big's indices by lo, for big_of: every pool over BIG_MIN is in here now, and a lookup must not walk them
 static int big_cmp(const void *x, const void *y) { uintptr_t a = g_big[*(const int *)x].lo, b = g_big[*(const int *)y].lo; return a < b ? -1 : a > b; }
 static int big_of(uint64_t addr);   // defined below (the pool table's binary search)
 static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n) {
@@ -1673,11 +1673,22 @@ static int pool_res_note(id<MTLBuffer> buf, char *out, size_t n) {
 }
 static int big_by_mem(const void *mem) { for (int i = 0; i < g_nbig; i++) if (g_big[i].mem == mem) return i; return -1; }
 static int big_of(uint64_t addr) {   // caller holds g_mu
-    if (!g_bidx_ok) { for (int i = 0; i < g_nbig; i++) g_bidx[i] = i; qsort(g_bidx, (size_t)g_nbig, sizeof g_bidx[0], big_cmp); g_bidx_ok = 1; }
+    if (!g_bidx_ok) {
+        for (int i = 0; i < g_nbig; i++) g_bidx[i] = i;
+        qsort(g_bidx, (size_t)g_nbig, sizeof g_bidx[0], big_cmp);
+        // A game may make a pool over storage that lies inside another pool's (Fire Emblem: Three Houses 1.2.0: 27 MB, 17 MB and 12 MB pools inside its 1544 MB one).
+        // The binary search alone then lands on the inner pool that starts last and misses the outer one that holds the address.
+        g_bidx_nested = 0; uintptr_t reach = 0;
+        for (int m = 0; m < g_nbig; m++) { const big_pool *p = &g_big[g_bidx[m]]; if (m && p->lo < reach) g_bidx_nested = 1; if (p->hi > reach) reach = p->hi; }
+        g_bidx_ok = 1;
+    }
     int lo = 0, hi = g_nbig - 1, hit = -1;
     while (lo <= hi) { int m = (lo + hi) / 2; if (g_big[g_bidx[m]].lo <= addr) { hit = m; lo = m + 1; } else hi = m - 1; }
-    if (hit >= 0) { int i = g_bidx[hit]; if (addr < g_big[i].hi) return i; }
-    return -1;   // pools do not overlap
+    if (hit < 0) return -1;
+    if (!g_bidx_nested) { int i = g_bidx[hit]; return addr < g_big[i].hi ? i : -1; }
+    int best = -1;   // nested pools: the first one made that holds the address, as upstream's linear walk answers
+    for (int m = hit; m >= 0; m--) { int i = g_bidx[m]; if (addr < g_big[i].hi && (best < 0 || i < best)) best = i; }
+    return best;
 }
 // Ordinary pools prepare their zero-copy buffer outside g_mu. Sparse runs publish the range
 // first and make the buffer on demand, since the next map can replace it before a GPU lookup.
@@ -1805,7 +1816,8 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
     if (bg >= 0) {
         if (record_run && !noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
         if (g_big[bg].has_chunks) atomic_fetch_sub_explicit(&g_big_chunked_n, 1, memory_order_relaxed);
-        free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
+        free(g_big[bg].chunk); g_big[bg] = g_big[--g_nbig]; g_pidx_ok = 0; g_plast = -1; g_bidx_ok = 0;   // big_of rebuilds its index: a stale one still names the removed pool and its freed chunk table, which big_lookup then writes (Three Houses: a malloc trap a second after its first save mount)
+        atomic_fetch_add(&g_pool_gen, 1); atomic_fetch_sub(&g_big_n, 1);
     }
 }
 // Once out of the table and with g_pool_gen bumped, a buffer is reached only by what a submission already encoded: so with none open it waits for the last committed fence, not the
@@ -3198,7 +3210,8 @@ static int loose_buf(uint64_t addr, uint64_t n, void **buf, uint64_t *off) {
     for (vm_address_t r = a; r < b; ) {   // every page must be mapped read-write, or Metal would wrap something the game does not own
         vm_address_t q = r; vm_size_t rs = 0; vm_region_basic_info_data_64_t vi; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj = MACH_PORT_NULL;
         if (vm_region_64(mach_task_self(), &q, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&vi, &cnt, &obj) != KERN_SUCCESS || q > r
-            || (vi.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) return 0;
+            || (vi.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE)) { if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj); return 0; }
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
         r = q + rs;
     }
     pthread_mutex_lock(&g_mu);
