@@ -638,7 +638,11 @@ int main(int argc, char **argv) {
     snprintf(cloud4, sizeof cloud4, "%s/iCloud Drive/Fourth Saves", root); snprintf(own4, sizeof own4, "%s/%s", cloud4, id);
     mkd(R1); mkd(R2); mkd(cloud4); snprintf(cf4, sizeof cf4, "%s/%s/save.dmsync", cloud4, id);
 #define REPORT(save, folder) (!launcher_report(save, folder, 0, 0, line, sizeof line) && !strchr(line, '\n'))
+    unsetenv("DM_NVN_TID");
     CHECK(!strcmp(dm_save_title(), DM_GAME_ID), "the title the iPhone launcher names the cloud file with is the profile's");
+    setenv("DM_NVN_TID", "010055D009F78000", 1);
+    CHECK(!strcmp(dm_save_title(), "010055D009F78000"), "in the game-free shell it is the picked game's, not the placeholder profile's");
+    unsetenv("DM_NVN_TID");
     CHECK(REPORT(R1, cloud4) && strstr(line, "sync=1 cloud=0 ") && strstr(line, "local=- ") && strstr(line, "conflict=0"),
           "no save here, none in the cloud: no conflict, nothing to replace (%s)", line);
     snprintf(p, sizeof p, "%s/game.dat", R1); put(p, "r1-with-progress");
