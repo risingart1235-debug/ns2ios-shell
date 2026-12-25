@@ -20366,7 +20366,8 @@ static uint64_t support_gpu(void) { static uint64_t gpu; if (!gpu) gpu = support
 // deferred release, so submissions encoded with it keep it. Only pools something gave an address in are listed (mtl_pool_addressed), each made resident, as the shader may reach any of them
 static id<MTLBuffer> g_gmem_buf; static uint64_t g_gmem_gen;
 static id<MTLBuffer> gmem_map(void) {
-    if (big_can_drain_now()) big_prepare_gmem();
+    // No big_prepare_gmem here: encode_args_full calls this under g_rmu, which big_promote's big_drop_chunk_textures takes again (os_unfair_lock is not recursive: Breath of the Wild
+    // was killed at every load of a save on the iPhone). big_prepare_shader promotes before the encode; a pool still in chunks is made whole by the big_full_locked loop below
     uint64_t gen = atomic_load(&g_pool_gen);
     if (g_gmem_buf && g_gmem_gen == gen) return g_gmem_buf;
     id<MTLBuffer> b = [g_dev newBufferWithLength:DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY options:MTLResourceStorageModeShared];
