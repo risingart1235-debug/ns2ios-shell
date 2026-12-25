@@ -43,6 +43,33 @@ int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id)
                 usleep(150 * 1000);
             }
             if (asked) fprintf(stderr, "[dm] save sync: the cloud's save downloaded in %.1f s\n", -[start timeIntervalSinceNow]);
+        } else {
+            // Here, but maybe an older version than iCloud's: read as it is, this device's save would then go out over the newer one. iCloud says so with a status other than
+            // Current (nil: the folder is not in iCloud). The newer version is asked for and waited for; without it the answer is "could not be read", so nothing is sent
+            NSString *status = nil;
+            NSDate *start = [NSDate date], *deadline = [NSDate dateWithTimeIntervalSinceNow:MATERIALIZE_S];
+            BOOL asked = NO;
+            for (;;) {
+                [src removeAllCachedResourceValues];
+                status = nil;
+                if (![src getResourceValue:&status forKey:NSURLUbiquitousItemDownloadingStatusKey error:nil] || !status) break;
+                if ([status isEqualToString:NSURLUbiquitousItemDownloadingStatusCurrent]) break;
+                NSError *failed = nil;
+                if (!asked) {
+                    asked = YES;
+                    fprintf(stderr, "[dm] save sync: this device's copy of the cloud's save is not the latest (%s): downloading it\n", status.UTF8String);
+                    if (![fm startDownloadingUbiquitousItemAtURL:src error:&failed] && !failed) failed = [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil];
+                } else [src getResourceValue:&failed forKey:NSURLUbiquitousItemDownloadingErrorKey error:nil];
+                if (failed || [deadline timeIntervalSinceNow] <= 0) {
+                    fprintf(stderr, "[dm] save sync: the cloud's latest save did not download in %.0f s%s%s\n", -[start timeIntervalSinceNow],
+                            failed ? ": " : "", failed ? (failed.localizedDescription.UTF8String ?: "no reason given") : "");
+                    errno = EIO;
+                    return -1;
+                }
+                usleep(150 * 1000);
+            }
+            if (asked) fprintf(stderr, "[dm] save sync: the cloud's latest save downloaded in %.1f s\n", -[start timeIntervalSinceNow]);
+            else if (status) fprintf(stderr, "[dm] save sync: iCloud says this device's copy of the cloud's save is the latest\n");
         }
         __block int r = -1;
         __block int saved_errno = 0;
