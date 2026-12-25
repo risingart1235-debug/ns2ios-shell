@@ -11035,6 +11035,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     // A typed-output entry point is the third thing a side library holds, so it keeps the library too (typed_fn falls back to it); the entry point
     // is only known below, which is where that line sits.
     if (o->has_alpha || o->has_logic) o->blib = lib;
+    if (stage == 0 && o->rf.has_vin) o->blib = lib;   // vin_fn's fallback
     // A function that declares function constants cannot go into a pipeline until it is specialized, even when every constant is optional. SPIRV-Cross declares one for shaders that read a
     // texel buffer (spvLinearTextureAlignmentOverride, used only through is_function_constant_defined; one of Pokémon Legends: Z-A's imgui pixel shaders, 2bd5037003980716): an empty set of
     // values keeps its default. Without it the first pipeline with that shader failed Metal's validation (`fragmentFunction main0 cannot be used to build a pipeline state`)
@@ -13883,7 +13884,11 @@ static id<MTLFunction> vin_fn(NvShader *vs) {   // the shadow-input entry point,
         vs->vfn_state = 2;
         size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bv.metallib", msl_dir_at(vs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), vs->key];
         NSString *name = vs->vinentry ?: vs->ventry;   // the reflection's name for it in this library (shader_load)
-        NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); id<MTLFunction> f = fn_load(lib, name, &e);
+        NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e);
+        // No side library: the package came from a machine without Apple's compiler, whose one library is the whole compile unit and holds main0_v / main0_zv too
+        // (nometal_run.py split_into_one_library, as at_fn and lo_fn). Only under a name of its own: ventry's would be the entry without the shadows
+        if (!lib && vs->blib && vs->vinentry && ![vs->vinentry isEqualToString:vs->ventry]) { lib = vs->blib; e = nil; }
+        id<MTLFunction> f = fn_load(lib, name, &e);
         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
         if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
         if (f) { vs->vfn = f; vs->vfn_state = 1; g_vin_loaded++; }
